@@ -2,3 +2,12 @@ Host *
   UseKeychain yes
   AddKeysToAgent yes
   IdentityFile ~/.ssh/id_ed25519
+Host github.com
+  AddKeysToAgent yes
+  UseKeychain yes
+  IdentityFile ~/.ssh/id_ed25519
+  # Unattended git jobs can start in a 2-second DarkWake; a connection opened as the
+  # Mac re-sleeps is dead on wake and ssh waited on it for 5h+ (19 Oct 2026).
+  ConnectTimeout 20
+  ServerAliveInterval 15
+  ServerAliveCountMax 3
