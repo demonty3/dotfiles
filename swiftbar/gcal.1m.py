@@ -61,9 +61,27 @@ WEEKS = 2              # picture: this week and next, Monday to Sunday, days alr
 FETCH_EVERY = 10 * 60  # seconds between trips to Google
 ROW_MAX = 60           # characters of the event name shown in the dropdown
 
+# With Google connected (./gcal.1m.py --google-setup), each calendar is read through Google's
+# Calendar API instead, which also gives each event's colour; the iCal address stays as the
+# fallback. Labels above, Google's calendar IDs here.
+GOOGLE_IDS = {
+    "Main": "primary",
+    "Uni deadlines": "bf0855685b6e2b09e0532a3bfa943ac04efdbdc0e6fb4362f6131c758f180126@group.calendar.google.com",
+    "UK holidays": "en-gb.uk#holiday@group.v.calendar.google.com",
+}
+# The colours Google Calendar shows for an event's colour choice (the API only gives a number,
+# and its own colour table is the old pastel set): Lavender, Sage, Grape, Flamingo, Banana,
+# Tangerine, Peacock, Graphite, Blueberry, Basil, Tomato.
+EVENT_COLOURS = {"1": "#7986CB", "2": "#33B679", "3": "#8E24AA", "4": "#E67C73", "5": "#F6BF26",
+                 "6": "#F4511E", "7": "#039BE5", "8": "#616161", "9": "#3F51B5", "10": "#0B8043",
+                 "11": "#D50000"}
+API = "https://www.googleapis.com/calendar/v3"
+TOKEN_URL = "https://oauth2.googleapis.com/token"
+SCOPE = "https://www.googleapis.com/auth/calendar.readonly"
+
 KEYCHAIN = "swiftbar-gcal"
 CACHE = Path.home() / "Library/Caches/swiftbar-gcal/events.json"
-CACHE_VERSION = 2      # bump when what's cached changes shape; a cache from another version is refetched
+CACHE_VERSION = 3      # bump when what's cached changes shape; a cache from another version is refetched
 GCAL = "https://calendar.google.com/calendar/r"
 SETTINGS = "https://calendar.google.com/calendar/r/settings"
 ME = Path(__file__).resolve()
@@ -87,6 +105,141 @@ def download(url):
     if r.returncode:
         raise RuntimeError(r.stderr.decode().strip() or f"curl exit {r.returncode}")
     return r.stdout
+
+
+# ---------- Google Calendar API (for colours) ----------
+# The sign-in (an OAuth client and a refresh token) is kept in the Keychain, base64-wrapped so
+# quotes in it can't upset `security`. Nothing here is written to disk.
+
+def keychain_get(account):
+    r = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", KEYCHAIN, "-a", account, "-w"],
+                       capture_output=True, text=True)
+    try:
+        return json.loads(base64.b64decode(r.stdout.strip())) if r.stdout.strip() else None
+    except ValueError:
+        return None
+
+
+def keychain_put(account, value):
+    blob = base64.b64encode(json.dumps(value).encode()).decode()
+    subprocess.run(["/usr/bin/security", "-i"], capture_output=True, text=True,
+                   input=f'add-generic-password -U -s {KEYCHAIN} -a "{account}"'
+                         f' -l "SwiftBar calendar: {account}" -w "{blob}"\n')
+
+
+def google_signed_in():
+    return bool(keychain_get("google-client") and keychain_get("google-token"))
+
+
+def post_form(url, fields):
+    from urllib.request import Request, urlopen
+    from urllib.parse import urlencode
+    from urllib.error import HTTPError
+    try:
+        with urlopen(Request(url, data=urlencode(fields).encode()), timeout=20) as r:
+            return json.loads(r.read())
+    except HTTPError as err:
+        body = err.read().decode(errors="replace")
+        try:
+            body = json.loads(body).get("error_description") or json.loads(body).get("error") or body
+        except ValueError:
+            pass
+        raise RuntimeError(f"Google sign-in: {body}"[:200]) from None
+
+
+def access_token():
+    """A fresh short-lived access token from the stored refresh token."""
+    client, token = keychain_get("google-client"), keychain_get("google-token")
+    if not (client and token):
+        raise RuntimeError("Google not connected")
+    got = post_form(TOKEN_URL, {"client_id": client["client_id"], "client_secret": client["client_secret"],
+                                "refresh_token": token["refresh_token"], "grant_type": "refresh_token"})
+    return got["access_token"]
+
+
+def api_get(path, token, **params):
+    from urllib.request import Request, urlopen
+    from urllib.parse import urlencode
+    from urllib.error import HTTPError
+    url = f"{API}{path}?{urlencode(params)}" if params else f"{API}{path}"
+    try:
+        with urlopen(Request(url, headers={"Authorization": f"Bearer {token}"}), timeout=20) as r:
+            return json.loads(r.read())
+    except HTTPError as err:
+        try:
+            msg = json.loads(err.read()).get("error", {}).get("message", "")
+        except ValueError:
+            msg = ""
+        raise RuntimeError(f"Google Calendar API {err.code}: {msg}"[:200]) from None
+
+
+def nearest_event_colour(hexs):
+    """A calendar's own colour, as the nearest of Google's event colours. Calendars set long ago
+    report an old pastel shade through the API; this brings them to what Google shows now."""
+    import colorsys
+    if not hexs or not re.fullmatch(r"#[0-9a-fA-F]{6}", hexs):
+        return None
+    if hexs.upper() in EVENT_COLOURS.values():
+        return hexs.upper()
+
+    def hls(h):
+        return colorsys.rgb_to_hls(*(int(h[i:i + 2], 16) / 255 for i in (1, 3, 5)))
+    h0, _, s0 = hls(hexs)
+    if s0 < 0.15:
+        return EVENT_COLOURS["8"]   # greyish: Graphite
+    return min((c for k, c in EVENT_COLOURS.items() if k != "8"),
+               key=lambda c: min(abs(hls(c)[0] - h0), 1 - abs(hls(c)[0] - h0)))
+
+
+def google_events(cal_id, token, first_day, days, cal_colour):
+    """The same event dicts expand() makes, from the Calendar API, each with its colour as `hex`."""
+    def midnight(d):
+        return datetime.combine(d, datetime.min.time()).astimezone()
+
+    out, page = [], None
+    while True:
+        params = {"singleEvents": "true", "orderBy": "startTime", "maxResults": "2500",
+                  "timeMin": midnight(first_day).isoformat(),
+                  "timeMax": midnight(first_day + timedelta(days=days)).isoformat()}
+        if page:
+            params["pageToken"] = page
+        got = api_get(f"/calendars/{quote(cal_id, safe='')}/events", token, **params)
+        for ev in got.get("items", []):
+            if ev.get("status") == "cancelled" or ev.get("eventType") == "workingLocation":
+                continue
+            s, e = ev.get("start", {}), ev.get("end", {})
+            all_day = "date" in s
+            if all_day:
+                start, end = date.fromisoformat(s["date"]), date.fromisoformat(e["date"])
+            else:
+                start = datetime.fromisoformat(s["dateTime"].replace("Z", "+00:00")).astimezone()
+                end = datetime.fromisoformat(e.get("dateTime", s["dateTime"]).replace("Z", "+00:00")).astimezone()
+            out.append({
+                "title": as_text(ev.get("summary")) or "(no title)",
+                "start": start.isoformat(), "end": end.isoformat(), "all_day": all_day,
+                "free": ev.get("transparency") == "transparent",
+                "where": as_text(ev.get("location")),
+                "notes": as_text(ev.get("description")),
+                "hex": EVENT_COLOURS.get(ev.get("colorId", "")) or cal_colour,
+            })
+        page = got.get("nextPageToken")
+        if not page:
+            return out
+
+
+def google_calendar_colours(token):
+    """Each calendar's own colour in Google, by calendar ID ("primary" included)."""
+    out = {}
+    # Only a shade from Google's old calendar palette is moved to its modern equivalent; a colour
+    # picked by hand is used as it is.
+    legacy = {v["background"].lower() for v in api_get("/colors", token).get("calendar", {}).values()}
+    for c in api_get("/users/me/calendarList", token, maxResults="250").get("items", []):
+        bg = (c.get("backgroundColor") or "").lower()
+        hexs = nearest_event_colour(bg) if bg in legacy else (bg.upper() or None)
+        out[c["id"]] = hexs
+        if c.get("primary"):
+            out["primary"] = hexs
+    return out
 
 
 def as_text(value):
@@ -162,14 +315,31 @@ def load(force=False):
     old = cache.get("calendars", {}) if same_shape else {}
     first, days = window(today)
 
+    # Google's API first (it carries colours); if it isn't connected or fails, the iCal address.
+    token, colours, google_error = None, {}, None
+    if google_signed_in():
+        try:
+            token = access_token()
+            colours = google_calendar_colours(token)
+        except Exception as err:
+            token, google_error = None, str(err)[:200]
+
     def one(cal):
         label = cal[0]
+        cal_id = GOOGLE_IDS.get(label)
+        api_error = None
+        if token and cal_id:
+            try:
+                return label, {"events": google_events(cal_id, token, first, days, colours.get(cal_id)),
+                               "fetched": time.time(), "covers": [first.isoformat(), days], "via": "api"}
+            except Exception as err:
+                api_error = str(err)[:200]
         url = address(cal)
         if not url:
             return label, {"missing": True}
         try:
             return label, {"events": expand(download(url), first, days), "fetched": time.time(),
-                           "covers": [first.isoformat(), days]}
+                           "covers": [first.isoformat(), days], "api_error": api_error}
         except Exception as err:
             # Offline or Google hiccup: keep showing the last good copy, and remember which days
             # it covers, so a day it never reached reads "not loaded" rather than free.
@@ -179,7 +349,9 @@ def load(force=False):
 
     with ThreadPoolExecutor() as pool:
         cache = {"version": CACHE_VERSION, "day": today.isoformat(), "fetched": time.time(),
-                 "calendars": dict(pool.map(one, CALENDARS))}
+                 "calendars": dict(pool.map(one, CALENDARS)),
+                 "google": "on" if token else "error" if google_error else "off",
+                 "google_error": google_error}
     CACHE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = CACHE.with_suffix(".tmp")
     tmp.write_text(json.dumps(cache))
@@ -222,7 +394,7 @@ def events_from(cache):
         for ev in cache.get("calendars", {}).get(label, {}).get("events", []):
             parse = date.fromisoformat if ev["all_day"] else datetime.fromisoformat
             out.append({**ev, "start": parse(ev["start"]), "end": parse(ev["end"]),
-                        "cal": label, "colour": colour})
+                        "cal": label, "colour": colour, "hex": ev.get("hex")})
     return out
 
 
@@ -245,7 +417,9 @@ def row(e, d, now, pre=""):
         when = f"{e['start']:%H:%M}–{e['end']:%H:%M}"
         past, live = e["end"] <= now, e["start"] <= now < e["end"]
         span = f"{day_name(e['start'])}, {when} ({length(e['end'] - e['start'])})"
-    colour = MUTED if past else MINT if live else e["colour"]
+    # A calendar given its own colour here (deadlines red, holidays grey) keeps it; anything
+    # else is shown in its Google colour, when Google is connected.
+    colour = MUTED if past else MINT if live else e["colour"] or e.get("hex")
     title = clean(e["title"], ROW_MAX)
     print(f"{pre}{when:<11}  {title}{'  ← now' if live else ''} | {ROW} {PLAIN}"
           + (f" color={colour}" if colour else ""))
@@ -331,8 +505,8 @@ def legend():
         return ",".join("#%02X%02X%02X" % pal[key] for pal in (PIC_LIGHT, PIC_DARK))
     print("What the colours mean | sfimage=questionmark.circle")
     for sf, colour_, text in [
-        ("square.fill", pair("event"), "Blue block: busy"),
-        ("square", pair("event"), "Blue outline: optional, set to “Free” in Google, not counted as busy"),
+        ("square.fill", pair("event"), "Solid block: busy, in its Google colour (blue until Google is connected)"),
+        ("square", pair("event"), "Outline: optional, set to “Free” in Google, not counted as busy"),
         ("square.fill", RED, "Red strip at the top of a day: uni deadline"),
         ("square.fill", MUTED, "Grey strip: any other all-day item"),
         ("minus", pair("now"), "Orange line: now. Faded: already over"),
@@ -419,6 +593,46 @@ def colour(pal, key, gone=False, k=GONE):
     return pal.get(key + "_gone") or mix(pal[key], pal["panel"], k)
 
 
+def rgb(hexs):
+    """'#8E24AA' as (142, 36, 170); None stays None."""
+    if not hexs or not re.fullmatch(r"#[0-9a-fA-F]{6}", hexs):
+        return None
+    return tuple(int(hexs[i:i + 2], 16) for i in (1, 3, 5))
+
+
+def light(c):
+    r, g, b = (v / 255 for v in c)
+    return 0.299 * r + 0.587 * g + 0.114 * b > 0.62
+
+
+def google_inks(pal, hue, gone):
+    """For an event in its Google colour: (block fill, text on the block, outline, text for an
+    outlined "Free" event), faded like the rest when it's over."""
+    dark = pal is PIC_DARK
+    fill = mix(hue, pal["panel"], 0.12) if dark else hue   # a touch softer at night, as Google is
+    on = (29, 29, 31) if light(fill) else (255, 255, 255)
+    line = hue
+    # Text straight on the background: lightened at night, darkened by day if it's a pale colour.
+    text = mix(hue, (255, 255, 255), 0.35) if dark else mix(hue, (0, 0, 0), 0.35) if light(hue) else hue
+    if gone:
+        fill, line = mix(fill, pal["panel"], GONE), mix(line, pal["panel"], GONE)
+        on, text = mix(on, fill, 0.35), mix(text, pal["panel"], 0.45)
+    return fill, on, line, text
+
+
+def chip_inks(pal, red, google, gone):
+    """(fill, text) for one all-day item's chip: deadlines red, others in their Google colour
+    when known, else grey."""
+    if google and not red:
+        fill, on, _, _ = google_inks(pal, google, False)
+        if gone:
+            fill = mix(fill, pal["panel"], 0.5)
+            on = mix(on, fill, 0.35)
+        return fill, on
+    key = "due_chip" if red else "chip"
+    return colour(pal, key, gone, 0.5), colour(pal, "on_" + key, gone, 0.5)
+
+
 def drawable(text):
     """Calendar text on one line, minus characters the font has no shape for (emoji, say),
     which would otherwise print as empty boxes. ('|' is fine here: this is a picture.)"""
@@ -490,8 +704,9 @@ class Canvas:
 
 def fortnight(events, now):
     """The picture's days, Monday this week to Sunday next, and what falls on each.
-    Timed events become pieces (from, to, title, free, red, over, whole), in hours after midnight
-    and cut at midnight, so a late night shows on both days. All-day items become (title, red);
+    Timed events become pieces (from, to, title, free, red, over, whole, hue), in hours after
+    midnight and cut at midnight, so a late night shows on both days; hue is the event's Google
+    colour as RGB, or None to use the palette's. All-day items become (title, red, hue);
     one set to "Busy" also adds a whole-day piece, so the day counts as taken."""
     monday = now.date() - timedelta(days=now.weekday())
     days = [monday + timedelta(days=i) for i in range(7 * WEEKS + 1)]
@@ -505,20 +720,21 @@ def fortnight(events, now):
 
     for e in events:
         red = e["colour"] == RED   # a calendar shown red in the list (Uni deadlines) is red here
+        hue = None if red else rgb(e.get("hex"))   # its Google colour, when Google is connected
         title = e["title"]
         if e["all_day"]:
             for i, d in enumerate(days):
                 if e["start"] <= d < e["end"]:
-                    allday[d].append((title, red))
+                    allday[d].append((title, red, hue))
                     if not e.get("free", True):
-                        timed[d].append((0, 24, title, False, red, mids[i + 1] <= now, True))
+                        timed[d].append((0, 24, title, False, red, mids[i + 1] <= now, True, hue))
             continue
         for i, d in enumerate(days):
             a, b = max(e["start"], mids[i]), min(e["end"], mids[i + 1])
             if a > b or a == mids[i + 1] or (a == b and a != e["start"]):
                 continue   # not on this day (an event with no length belongs where it starts)
             timed[d].append((0 if a == mids[i] else hours(a), 24 if b == mids[i + 1] else hours(b),
-                             title, e.get("free", False), red, b <= now, False))
+                             title, e.get("free", False), red, b <= now, False, hue))
     return days, timed, allday
 
 
@@ -588,8 +804,9 @@ def column(c, x0, gy, d, pieces, now, pal, w=COLW, hour=HOUR, f=None, line=LINE,
     c.rect(x0, gy, x0 + w, gy + gh, 3, fill=dim if d < today else bg)
     whole = [p for p in pieces if p[6]]
     if whole:   # an all-day item set to "Busy" in Google: the whole day is taken
-        c.rect(x0, gy, x0 + w, gy + gh, 3,
-               fill=mix(colour(pal, "due" if whole[0][4] else "event", d < today), bg, 0.7))
+        tint = (google_inks(pal, whole[0][7], d < today)[0] if whole[0][7]
+                else colour(pal, "due" if whole[0][4] else "event", d < today))
+        c.rect(x0, gy, x0 + w, gy + gh, 3, fill=mix(tint, bg, 0.7))
     if d == today and now_h > H0:   # the part of today already gone
         c.rect(x0, gy, x0 + w, gy + (min(now_h, H1) - H0) * hour, 3, fill=dim)
     for h in range(H0 + 1, H1):
@@ -604,17 +821,21 @@ def column(c, x0, gy, d, pieces, now, pal, w=COLW, hour=HOUR, f=None, line=LINE,
         if bottom > gy + gh:   # a short one just before H1: keep it inside the grid
             top, bottom = gy + gh - 2.5, gy + gh
         spans.append((top, bottom))
-    for (s, e, t, free, red, over, _), (top, bottom), (lane, n) in zip(shown, spans, lanes(spans)):
+    for (s, e, t, free, red, over, _, google), (top, bottom), (lane, n) in zip(shown, spans, lanes(spans)):
         xa, xb = x0 + lane * w / n, x0 + (lane + 1) * w / n
         hue, t = "due" if red else "event", drawable(t)
+        if google:   # the event's own colour in Google
+            fill, on, edge, text = google_inks(pal, google, over)
+        else:
+            fill, on = colour(pal, hue, over), colour(pal, "on_" + hue, over)
+            edge, text = fill, colour(pal, hue + "_free", over)
         if free:   # marked "Free" in Google: an outline, and not counted busy
-            c.rect(xa + 1.6, top + 0.6, xb - 1.6, bottom - 0.6, 3,
-                   outline=colour(pal, hue, over), width=1.2)
-            ink = colour(pal, hue + "_free", over)
+            c.rect(xa + 1.6, top + 0.6, xb - 1.6, bottom - 0.6, 3, outline=edge, width=1.2)
+            ink = text
             t = re.sub(r"^\(optional\)\s*", "", t, flags=re.I)   # the outline says it
         else:
-            c.rect(xa + 1, top, xb - 1, bottom, 3, fill=colour(pal, hue, over))
-            ink = colour(pal, "on_" + hue, over)
+            c.rect(xa + 1, top, xb - 1, bottom, 3, fill=fill)
+            ink = on
         if clocks:
             t = f"{hhmm(s)}–{hhmm(e)} {t}"
         room = bottom - top - 1.5
@@ -684,12 +905,11 @@ def draw(days, timed, allday, now, pal, unknown=frozenset()):
             for i, d in enumerate(wk):
                 x0 = LEFT + i * (COLW + GAP)
                 chips = sorted(allday[d], key=lambda t: not t[1])
-                for j, (t, red) in enumerate(chips if len(chips) <= 2 else chips[:1]):
-                    key = "due_chip" if red else "chip"
-                    c.rect(x0 + 1, y + j * CHIP, x0 + COLW - 1, y + j * CHIP + 11.5, 3,
-                           fill=colour(pal, key, d < today, 0.5))
+                for j, (t, red, google) in enumerate(chips if len(chips) <= 2 else chips[:1]):
+                    fill, ink = chip_inks(pal, red, google, d < today)
+                    c.rect(x0 + 1, y + j * CHIP, x0 + COLW - 1, y + j * CHIP + 11.5, 3, fill=fill)
                     for s in c.fit(drawable(t), tiny, COLW - 8, 1):
-                        c.text(x0 + 4, y + j * CHIP + 6, s, tiny, colour(pal, "on_" + key, d < today, 0.5), "lm")
+                        c.text(x0 + 4, y + j * CHIP + 6, s, tiny, ink, "lm")
                 if len(chips) > 2:
                     c.text(x0 + 4, y + CHIP + 6, f"+{len(chips) - 1} more", tiny, pal["muted"], "lm")
             y += strips[wi] * CHIP + 2
@@ -730,11 +950,11 @@ def day_box(name, d, pieces, chips, free, hours, now, pal):
     c.text(BOX_W - BOX_EDGE, y + HEAD / 2, f"{hours}h free", font(10.5),
            pal["roomy"] if hours >= 10 else pal["muted"], "rm")
     y += HEAD
-    for j, (t, red) in enumerate(shown):
-        key = "due_chip" if red else "chip"
-        c.rect(BOX_EDGE, y + j * 15, BOX_W - BOX_EDGE, y + j * 15 + 13.5, 3, fill=pal[key])
+    for j, (t, red, google) in enumerate(shown):
+        fill, ink = chip_inks(pal, red, google, False)
+        c.rect(BOX_EDGE, y + j * 15, BOX_W - BOX_EDGE, y + j * 15 + 13.5, 3, fill=fill)
         for s in c.fit(drawable(t), tiny, wide - 10, 1):
-            c.text(BOX_EDGE + 5, y + j * 15 + 7, s, tiny, pal["on_" + key], "lm")
+            c.text(BOX_EDGE + 5, y + j * 15 + 7, s, tiny, ink, "lm")
     if len(shown) < len(chips):
         c.text(BOX_EDGE + 5, y + len(shown) * 15 + 7, f"+{len(chips) - len(shown)} more", tiny, pal["muted"], "lm")
     y += strip + BOX_PAD
@@ -804,6 +1024,12 @@ def render(cache):
             print(f"--{clean(info['error'], 90)} | color={MUTED} size=12 {PLAIN}")
             if not public:
                 print(f"--Reconnect {label}… | sfimage=link {setup}")
+    google_setup = f"bash={ME} param1=--google-setup terminal=true"
+    api_errors = [i.get("api_error") for i in calendars.values() if i.get("api_error")]
+    if cache.get("google") == "error" or api_errors:
+        print(f"Google colours: couldn't load, showing plain colours | sfimage=exclamationmark.triangle color={AMBER}")
+        print(f"--{clean(cache.get('google_error') or api_errors[0], 90)} | color={MUTED} size=12 {PLAIN}")
+        print(f"--Reconnect Google… | sfimage=link {google_setup}")
     print("This week and next | sfimage=calendar")
     for line in picture(days, timed, allday, now, pal, unknown).splitlines():
         print(f"--{line}")
@@ -811,6 +1037,10 @@ def render(cache):
     legend()
     print("More | sfimage=ellipsis.circle")
     print(f"--Refresh now | sfimage=arrow.clockwise bash={ME} param1=--refresh terminal=false refresh=true")
+    if cache.get("google") == "off":
+        print(f"--Show Google's event colours… | sfimage=paintpalette {google_setup}")
+    elif cache.get("google") == "on":
+        print(f"--Reconnect Google (event colours)… | sfimage=paintpalette {google_setup}")
     reconnect = [c for c in CALENDARS if not c[2] and not calendars.get(c[0], {}).get("missing")]
     if reconnect:
         print("--Reconnect a calendar | sfimage=gearshape")
@@ -876,9 +1106,166 @@ def setup(label):
           " The menu bar is updating now; you can close this window.")
 
 
+CONSOLE = "https://console.cloud.google.com"
+
+
+def step(n, text, url=None):
+    print(f"\n── Step {n} ──\n{text}")
+    if url:
+        input("\nPress Return to open that page in your browser… ")
+        subprocess.run(["open", url])
+    input("\nPress Return here once that's done… ")
+
+
+def find_client_file():
+    """The OAuth client file just downloaded from Google, or one the user drags in."""
+    downloads = sorted((Path.home() / "Downloads").glob("client_secret_*.json"),
+                       key=lambda p: p.stat().st_mtime, reverse=True)
+    if downloads and time.time() - downloads[0].stat().st_mtime < 3 * 3600:
+        print(f"\nFound the file Google gave you: {downloads[0].name}")
+        return downloads[0]
+    while True:
+        raw = input("\nCouldn't find it in Downloads. Drag the downloaded .json file into this window,"
+                    " then press Return: ").strip().strip("'\"").replace("\\ ", " ")
+        if not raw:
+            sys.exit("Nothing given, so nothing changed.")
+        if Path(raw).expanduser().is_file():
+            return Path(raw).expanduser()
+        print("  That isn't a file I can open. Try dragging it in again.")
+
+
+def sign_in(client):
+    """Google's sign-in for an installed app: the browser comes back to a one-off local page
+    with a code, which is swapped for a refresh token. PKCE keeps the code useless to anyone else."""
+    import hashlib
+    import secrets
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from urllib.parse import urlencode, urlparse, parse_qs
+
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    state = secrets.token_urlsafe(16)
+    got = {}
+
+    class Back(BaseHTTPRequestHandler):
+        def do_GET(self):
+            q = parse_qs(urlparse(self.path).query)
+            if q.get("state", [""])[0] != state:
+                self.send_response(400)
+                self.end_headers()
+                return
+            got.update({k: v[0] for k, v in q.items()})
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            ok = "code" in got
+            self.wfile.write((
+                "<html><body style='font:16px -apple-system;margin:3em'>"
+                + ("<h2>Connected.</h2><p>You can close this tab and go back to Terminal.</p>" if ok else
+                   f"<h2>Not connected</h2><p>Google said: {html.escape(got.get('error', 'no reason given'))}</p>")
+                + "</body></html>").encode())
+
+        def log_message(self, *a):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Back)
+    server.timeout = 300
+    redirect = f"http://127.0.0.1:{server.server_port}"
+    url = "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode({
+        "client_id": client["client_id"], "redirect_uri": redirect, "response_type": "code",
+        "scope": SCOPE, "access_type": "offline", "prompt": "consent", "state": state,
+        "code_challenge": challenge, "code_challenge_method": "S256"})
+    subprocess.run(["open", url])
+    while not got:
+        server.handle_request()
+        if not got:
+            sys.exit("No answer from Google within 5 minutes, so nothing changed. Run this again to retry.")
+    server.server_close()
+    if "code" not in got:
+        sys.exit(f"Google didn't connect ({got.get('error', 'no reason given')}), so nothing changed.")
+    token = post_form(TOKEN_URL, {"client_id": client["client_id"], "client_secret": client["client_secret"],
+                                  "code": got["code"], "code_verifier": verifier,
+                                  "redirect_uri": redirect, "grant_type": "authorization_code"})
+    if "refresh_token" not in token:
+        sys.exit("Google connected but gave no lasting sign-in, so nothing changed. Run this again.")
+    return {"refresh_token": token["refresh_token"]}
+
+
+def google_setup():
+    print("Showing your Google Calendar colours in the menu bar.\n")
+    print("Google only shares event colours through its official Calendar connection, so this")
+    print("makes a small private app on your Google account that can READ your calendar, nothing")
+    print("else. It's free. Use the Google account your calendar is on.")
+    print("Everything it needs is kept in your Mac's Keychain.")
+
+    if keychain_get("google-client") and input(
+            "\nGoogle's app is already set up here. Just sign in again? [Y/n] ").strip().lower() in ("", "y", "yes"):
+        client = keychain_get("google-client")
+        downloaded = None
+    else:
+        step(1, "Make a project to hold the app. On the page that opens:\n"
+                "  • Project name: Menu bar calendar\n"
+                "  • Click Create, and wait a few seconds until it's made.",
+             f"{CONSOLE}/projectcreate")
+        step(2, "Switch on Google's Calendar connection for it. On the page that opens:\n"
+                "  • Check the project name at the top says “Menu bar calendar” (switch to it if not).\n"
+                "  • Click Enable.",
+             f"{CONSOLE}/apis/library/calendar-json.googleapis.com")
+        step(3, "Name the app. On the page that opens, click Get started, then:\n"
+                "  • App name: Menu bar calendar.  User support email: your address.  Next.\n"
+                "  • Audience: External.  Next.\n"
+                "  • Contact email: your address.  Next.\n"
+                "  • Tick that you agree, then Continue and Create.",
+             f"{CONSOLE}/auth/overview")
+        step(4, "Let your own account in. On the page that opens, under “Test users”, click\n"
+                "Add users, type your Google address, and Save. (Leave the app in Testing: publishing\n"
+                "it needs a homepage and privacy-policy page. In Testing, Google ends the sign-in after\n"
+                "7 days; the menu then offers “Reconnect Google…”, one click and a sign-in.)",
+             f"{CONSOLE}/auth/audience")
+        step(5, "Make the key this Mac signs in with. On the page that opens:\n"
+                "  • Application type: Desktop app.  Name: Menu bar calendar.  Create.\n"
+                "  • In the box that appears, click Download JSON. (Then you can close the box.)",
+             f"{CONSOLE}/auth/clients/create")
+        downloaded = find_client_file()
+        try:
+            raw = json.loads(downloaded.read_text())
+            raw = raw.get("installed") or raw.get("web") or raw
+            client = {"client_id": raw["client_id"], "client_secret": raw["client_secret"]}
+        except (OSError, ValueError, KeyError):
+            sys.exit("That file isn't the one Google gives for a Desktop app. Run this again from step 5.")
+        keychain_put("google-client", client)
+        if keychain_get("google-client") != client:
+            sys.exit("Couldn't save to the Keychain, so nothing changed.")
+
+    print("\n── Last step ──\nSign in to Google in the browser tab that opens now.")
+    print("Google will warn “Google hasn't verified this app”: that's expected, because the app is")
+    print("your own. Click Advanced, then “Go to Menu bar calendar (unsafe)”, then Continue.")
+    input("\nPress Return to open the sign-in… ")
+    keychain_put("google-token", sign_in(client))
+    if not google_signed_in():
+        sys.exit("Couldn't save to the Keychain, so nothing changed.")
+
+    cache = load(force=True)
+    if cache.get("google") != "on":
+        sys.exit(f"Signed in, but reading the calendar failed: {cache.get('google_error')}")
+    events = [e for c in cache["calendars"].values() for e in c.get("events", [])]
+    subprocess.run(["open", "-g", "swiftbar://refreshallplugins"])
+    print(f"\nDone: read {len(events)} events with their colours. The menu bar is updating now.")
+    if downloaded:
+        if input(f"\nThe file {downloaded.name} is now in the Keychain and no longer needed."
+                 " Move it to the Bin? [Y/n] ").strip().lower() in ("", "y", "yes"):
+            subprocess.run(["/usr/bin/osascript", "-e",
+                            f'tell application "Finder" to delete POSIX file "{downloaded}"'],
+                           capture_output=True)
+            print("Moved to the Bin.")
+    print("You can close this window.")
+
+
 if __name__ == "__main__":
     args = sys.argv[1:]
-    if args[:1] == ["--setup"]:
+    if args[:1] == ["--google-setup"]:
+        google_setup()
+    elif args[:1] == ["--setup"]:
         setup(" ".join(args[1:]).replace("_", " ") or "Main")
     elif args[:1] == ["--refresh"]:
         load(force=True)
