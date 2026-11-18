@@ -1218,9 +1218,15 @@ def google_setup():
                 "  • Tick that you agree, then Continue and Create.",
              f"{CONSOLE}/auth/overview")
         step(4, "Let your own account in. On the page that opens, under “Test users”, click\n"
-                "Add users, type your Google address, and Save. (Leave the app in Testing: publishing\n"
-                "it needs a homepage and privacy-policy page. In Testing, Google ends the sign-in after\n"
-                "7 days; the menu then offers “Reconnect Google…”, one click and a sign-in.)",
+                "Add users, type your Google address, and Save.\n"
+                "A new app starts in Testing, where Google ends the sign-in after 7 days and the menu\n"
+                "offers “Reconnect Google…”. To make the sign-in last, publish the app afterwards:\n"
+                "  • On the Branding page, set the home page to https://demonty3.github.io/menu-bar-calendar/\n"
+                "    and the privacy policy to https://demonty3.github.io/menu-bar-calendar/privacy.html,\n"
+                "    add the authorised domain demonty3.github.io, and Save.\n"
+                "  • Back on this page, click Publish app, then Confirm.\n"
+                "  • Then choose “Reconnect Google…” once, so the sign-in is made under the published app.\n"
+                "(The app made on 18 Nov 2026 is already published.)",
              f"{CONSOLE}/auth/audience")
         step(5, "Make the key this Mac signs in with. On the page that opens:\n"
                 "  • Application type: Desktop app.  Name: Menu bar calendar.  Create.\n"
