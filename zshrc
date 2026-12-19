@@ -97,6 +97,5 @@ omd() {
 # Config: ~/.config/starship.toml. Starship's python module replaces the old pyenv RPROMPT.
 eval "$(starship init zsh)"
 
-# GitHub MCP server token — pulled from the gh CLI keychain (added 2026-06-15)
-export GITHUB_PERSONAL_ACCESS_TOKEN="$(gh auth token)"
+# GitHub MCP server token: moved to zprofile on 2026-11-01 so the Claude desktop app sees it.
 # ANTHROPIC_API_KEY export removed 2026-07-15 — Claude Code uses the subscription login.
