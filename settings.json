@@ -56,7 +56,6 @@
         "**/tmp/**": true,
         "**/vendor/**": true
     },
-    "git.enabled": false,
     "notebook.diff.ignoreMetadata": true,
     "notebook.lineNumbers": "on",
     "notebook.markup.fontSize": 13,
@@ -87,4 +86,15 @@
     "parallels-desktop.extension.path": "/Users/henrydemontfort/.parallels-desktop-vscode",
     "parallels-desktop.git.path": "/opt/homebrew/bin/git",
     "parallels-desktop.brew.path": "/opt/homebrew/bin/brew",
+    "parallels-desktop.devops-service.path": "/Users/henrydemontfort/.parallels-desktop-vscode/tools/prldevops",
+    "security.workspace.trust.untrustedFiles": "open",
+    "notebook.cellToolbarLocation": {
+      "default": "right",
+      "jupyter-notebook": "right"
+    },
+    "geminicodeassist.inlineSuggestions.enableAuto": true,
+    "claudeCode.preferredLocation": "panel",
+    "git.blame.editorDecoration.enabled": true,
+    "github-actions.workflows.pinned.refresh.enabled": true,
+    "git.diagnosticsCommitHook.enabled": true,
 }
